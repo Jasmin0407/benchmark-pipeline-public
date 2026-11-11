@@ -99,8 +99,27 @@ def _validate_config_contract(cfg: Dict[str, Any]) -> None:
     if repeats is None or int(repeats) < 1:
         raise ValueError("Invalid config: run.repeats must be an integer >= 1")
 
+    diag = cfg.get("diagnostics", {})
+    if not isinstance(diag, dict) or not isinstance(diag.get("enabled", False), bool):
+        raise ValueError("Invalid config: diagnostics.enabled must be a boolean")
+
     metrics = cfg.get("metrics") or {}
+    if metrics.get("memory_sampling_strategy", "inline") not in ("inline", "threaded"):
+        raise ValueError("metrics.memory_sampling_strategy must be inline or threaded")
     energy = metrics.get("energy") or {}
+    if not isinstance(energy.get("adaptive", False), bool):
+        raise ValueError("metrics.energy.adaptive must be boolean")
+    ov_settings = cfg.get("openvino") or {}
+    if not isinstance(ov_settings, dict):
+        raise ValueError("openvino must be a mapping")
+    if ov_settings.get("request_mode", "per_call") not in ("per_call", "reuse"):
+        raise ValueError("openvino.request_mode must be per_call or reuse")
+    if not isinstance(ov_settings.get("copy_outputs", False), bool):
+        raise ValueError("openvino.copy_outputs must be boolean")
+    for name in ("inference_num_threads", "num_streams"):
+        value = ov_settings.get(name)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
+            raise ValueError("openvino." + name + " must be a positive integer or null")
 
     enabled = energy.get("enabled", False)
     if not isinstance(enabled, bool):

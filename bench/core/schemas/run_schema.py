@@ -29,6 +29,9 @@ class ModelSchema(BaseModel):
     input_shape: List[int]
     dtype: str
     parameters: Optional[int] = None
+    parameters_trainable: Optional[int] = None
+    initializer_elements: Optional[int] = None
+    parameter_count_kind: Optional[str] = None
     size_on_disk_bytes: Optional[int] = None
     dtype_breakdown: Optional[Dict[str, int]] = None
     fs_hz: Optional[float] = None
@@ -126,7 +129,7 @@ class ExperimentContextSchema(BaseModel):
 class MetricsSchema(BaseModel):
     model_config = ConfigDict(extra="allow")
 
-    macs: Optional[Dict[str, Optional[float]]] = None
+    macs: Optional[Dict[str, Any]] = None
     inference_time_ms: Optional[Dict[str, Any]] = None
     throughput_sps: Optional[float] = None
     cpu_utilization_pct: Optional[Dict[str, Any]] = None

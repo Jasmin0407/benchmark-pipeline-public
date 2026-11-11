@@ -1,267 +1,201 @@
 # bench/core/metrics/macs_meter.py
-"""
-MacsMeter
+"""Library-based model complexity profiling.
 
-Estimates Multiply-Accumulate operations (MACs) and parameter counts.
-
-Backends
---------
-- torch:
-    Uses ptflops if available. Requires a torch.nn.Module instance.
-    State-dict-only files are intentionally not reconstructed here (public repo safety & generality).
-
-- onnx:
-    Best-effort static graph estimation for common ops (Conv, MatMul, Gemm).
-    Uses ONNX shape inference to retrieve tensor shapes.
-
-Notes
------
-MAC accounting conventions vary across tools/papers (MACs vs FLOPs).
-This meter reports MACs (multiply-accumulate pairs) under a consistent definition per op.
+These are tool-specific MAC *estimates*, not measured hardware operations.
+ONNX uses onnx-tool's convention, which includes some non-multiplication ops.
+The original model is never modified or overwritten.
 """
 
 from __future__ import annotations
 
-from typing import Dict, Optional, List, Any
+import importlib.metadata
+from io import StringIO
+import warnings
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
-# Torch + ptflops (optional)
-try:
-    import torch
-    import torch.nn as nn
-except Exception:
-    torch = None
-    nn = None
+import numpy as np
 
-try:
-    from ptflops import get_model_complexity_info
-except Exception:
-    get_model_complexity_info = None
 
-# ONNX (required for ONNX MAC estimation)
-try:
-    import onnx
-    import onnx.numpy_helper as numpy_helper
-    from onnx import shape_inference
-except Exception:
-    onnx = None
-    numpy_helper = None
-    shape_inference = None
+def _version(package: str) -> Optional[str]:
+    try:
+        return importlib.metadata.version(package)
+    except importlib.metadata.PackageNotFoundError:
+        return None
 
 
 class MacsMeter:
     def __init__(self, framework: str = "torch"):
         self.framework = str(framework).lower()
 
-    def analyze(self, model_path: str, input_shape: List[int]) -> Optional[Dict[str, float]]:
-        """
-        Analyze model MACs.
-
-        Parameters
-        ----------
-        model_path:
-            Path to the model file (.pt/.pth for torch, .onnx for onnx).
-        input_shape:
-            Full input tensor shape including batch dimension.
-
-        Returns
-        -------
-        Dict[str, float] or None
-        """
+    def analyze(self, model_path: str, input_shape: List[int]) -> Dict[str, Any]:
+        """Profile one model for the *full* input shape (including batch)."""
+        tool = "ptflops" if self.framework == "torch" else "onnx-tool"
+        result: Dict[str, Any] = {
+            "macs_total": None,
+            "macs_per_sample": None,
+            "status": "failed",
+            "profiler": tool,
+            "profiler_version": _version(tool),
+            "counting_convention": "ptflops-aten" if self.framework == "torch" else "onnx-tool-native",
+            "profile_batch_size": None,
+            "profile_input_shape": list(input_shape),
+            "unsupported_ops": [],
+            "warnings": [],
+        }
         try:
+            if not input_shape or any(int(d) <= 0 for d in input_shape):
+                raise ValueError("A fully resolved, positive input_shape including batch is required")
+            result["profile_batch_size"] = int(input_shape[0])
+
             if self.framework == "torch":
-                return self._analyze_torch(model_path, input_shape)
-            if self.framework == "onnx":
-                return self._analyze_onnx(model_path, input_shape)
+                self._analyze_torch(model_path, input_shape, result)
+            elif self.framework == "onnx":
+                self._analyze_onnx(model_path, input_shape, result)
+            else:
+                raise ValueError(f"Unsupported MACs framework: {self.framework}")
+        except Exception as exc:
+            # Never present a failed or incomplete estimate as a valid numerical result.
+            result["macs_total"] = None
+            result["macs_per_sample"] = None
+            result["status"] = "failed"
+            # Do not expose absolute workstation paths in benchmark warnings.
+            message = str(exc).replace(str(model_path), Path(model_path).name)
+            result["warnings"].append(f"{type(exc).__name__}: {message}")
+            print(f"[WARN] MACs analysis failed: {type(exc).__name__}: {message}")
+        return result
 
-            print(f"[WARN] Unsupported MACs framework: {self.framework}")
-            return None
-        except Exception as e:
-            print(f"[WARN] MACs analysis failed: {e}")
-            return None
+    def _analyze_torch(self, model_path: str, input_shape: List[int], result: Dict[str, Any]) -> None:
+        import torch
+        import torch.nn as nn
+        from ptflops import get_model_complexity_info
 
-    def _analyze_torch(self, model_path: str, input_shape: List[int]) -> Dict[str, float]:
-        """
-        Torch MAC estimation via ptflops.
-
-        Requires:
-        - torch installed
-        - ptflops installed
-        - model file loads into a torch.nn.Module
-        """
-        if torch is None or nn is None:
-            print("[WARN] PyTorch not installed; skipping torch MACs.")
-            return {}
-        if get_model_complexity_info is None:
-            print("[WARN] ptflops not installed; skipping torch MACs.")
-            return {}
-
-        device = "cpu"
-
-        model = torch.load(model_path, map_location=device)
-
+        # The existing pipeline accepts whole nn.Module files, not state-dict-only files.
+        # As with the original implementation, only load files from trusted sources.
+        try:
+            model = torch.load(model_path, map_location="cpu", weights_only=False)
+        except TypeError:  # older PyTorch versions
+            model = torch.load(model_path, map_location="cpu")
         if not isinstance(model, nn.Module):
-            # Public-repo safe default: do not reconstruct unknown models from state_dict.
-            print(
-                "[WARN] Torch model file did not contain a torch.nn.Module instance. "
-                "State-dict-only files are not reconstructed by default. "
-                "Export to ONNX for MAC estimation or provide a model factory hook."
-            )
-            return {}
-
+            raise TypeError("PyTorch MAC profiling requires a saved nn.Module, not a state_dict")
         model.eval()
 
-        # ptflops expects input shape without batch dimension
-        macs, params = get_model_complexity_info(
-            model,
-            tuple(input_shape[1:]),
-            as_strings=False,
-            print_per_layer_stat=False,
+        # ptflops adds a batch dimension of 1 automatically.
+        diagnostics = StringIO()
+        with torch.inference_mode(), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            macs_one, params = get_model_complexity_info(
+                model,
+                tuple(int(d) for d in input_shape[1:]),
+                backend="aten",
+                as_strings=False,
+                print_per_layer_stat=False,
+                verbose=True,
+                ost=diagnostics,
+            )
+        if macs_one is None:
+            raise ValueError("ptflops did not return a MAC count")
+
+        # ptflops' batch=1 estimate: scaling requires independent samples.
+        # Keep this assumption visible rather than silently dividing by the batch size.
+        batch = int(input_shape[0])
+        result["macs_per_sample"] = float(macs_one)
+        result["macs_total"] = float(macs_one) * batch
+        result["parameters_total"] = float(params) if params is not None else None
+        result["batch_scaling"] = "linear_assumed_independent_samples"
+        result["warnings"].extend(str(w.message) for w in caught)
+        skipped_lines = sorted({
+            line.strip() for line in diagnostics.getvalue().splitlines()
+            if "Warning:" in line
+        })
+        result["warnings"].extend(skipped_lines)
+        result["unsupported_ops"] = sorted({
+            line.split("Warning: ", 1)[1].split(" operation is ", 1)[0]
+            for line in skipped_lines
+            if "Warning: " in line and " operation is " in line
+        })
+        # ATen may omit functional/custom ops without reporting them through Python warnings.
+        # It is not possible to certify full op coverage from the ptflops return value.
+        result["status"] = "partial"
+        result["warnings"].append(
+            "ATen operator coverage cannot be proven automatically; inspect ptflops verbose diagnostics."
         )
 
-        batch = float(input_shape[0]) if input_shape and input_shape[0] else 1.0
+    def _analyze_onnx(self, model_path: str, input_shape: List[int], result: Dict[str, Any]) -> None:
+        import onnx
+        import onnx_tool
+        from onnx_tool.node import Node
 
-        return {
-            "macs_total": float(macs),
-            "macs_per_sample": float(macs / batch) if batch > 0 else float(macs),
-            "parameters_total": float(params),
-        }
+        if Path(model_path).suffix.lower() != ".onnx":
+            raise ValueError("ONNX complexity profiling requires the original .onnx model")
 
-    def _analyze_onnx(self, model_path: str, input_shape: List[int]) -> Dict[str, float]:
-        """
-        ONNX MAC estimation for common ops.
+        proto = onnx.load(model_path, load_external_data=False)
+        initializers = {t.name for t in proto.graph.initializer}
+        inputs = [t for t in proto.graph.input if t.name not in initializers]
+        if not inputs:
+            raise ValueError("No dynamic ONNX data inputs were found")
 
-        Best-effort approach:
-        - Run ONNX shape inference to access intermediate tensor shapes.
-        - Estimate MACs for Conv / MatMul / Gemm where shapes allow.
-        """
-        if onnx is None or numpy_helper is None or shape_inference is None:
-            print("[WARN] ONNX dependencies not installed; skipping ONNX MACs.")
-            return {}
+        # The configured shape describes the first data input. Other inputs can
+        # be resolved from fixed ONNX dimensions or shared symbolic dimensions
+        # (e.g. 'batch', 'sequence'). Never guess unresolved input shapes.
+        first = inputs[0]
+        if len(first.type.tensor_type.shape.dim) != len(input_shape):
+            raise ValueError("Configured input rank differs from the first ONNX input rank")
+        symbolic = {}
+        for dim, value in zip(first.type.tensor_type.shape.dim, input_shape):
+            if dim.HasField("dim_value") and dim.dim_value > 0 and dim.dim_value != int(value):
+                raise ValueError("Configured input shape differs from a fixed ONNX dimension")
+            if dim.HasField("dim_param") and dim.dim_param:
+                existing = symbolic.setdefault(dim.dim_param, int(value))
+                if existing != int(value):
+                    raise ValueError("Inconsistent symbolic ONNX input dimensions")
 
-        model = onnx.load(model_path)
-        model = shape_inference.infer_shapes(model)
+        input_data = {}
+        input_shapes = {}
+        for index, vi in enumerate(inputs):
+            if index == 0:
+                shape = list(input_shape)
+            else:
+                shape = []
+                for dim in vi.type.tensor_type.shape.dim:
+                    if dim.HasField("dim_value") and dim.dim_value > 0:
+                        shape.append(int(dim.dim_value))
+                    elif dim.HasField("dim_param") and dim.dim_param in symbolic:
+                        shape.append(symbolic[dim.dim_param])
+                    else:
+                        raise ValueError(f"ONNX input {vi.name!r} has an unresolved dimension")
+            dtype = onnx.helper.tensor_dtype_to_np_dtype(vi.type.tensor_type.elem_type)
+            input_shapes[vi.name] = list(shape)
+            input_data[vi.name] = np.zeros(tuple(shape), dtype=dtype)
+        result["profile_input_shapes"] = input_shapes
 
-        # Map initializers (weights) by name
-        initializer_map = {init.name: numpy_helper.to_array(init) for init in model.graph.initializer}
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            profiled = onnx_tool.Model(model_path)
+            # Shape-only inference; the library handles Conv1D/Gemm/batched MatMul.
+            profiled.graph.shape_infer(input_data)
+            profiled.graph.profile()
 
-        # Helper: get tensor shape from value_info / inputs / outputs
-        def get_shape(name: str) -> Optional[List[int]]:
-            candidates = list(model.graph.value_info) + list(model.graph.input) + list(model.graph.output)
-            for vi in candidates:
-                if vi.name == name:
-                    dims = []
-                    for d in vi.type.tensor_type.shape.dim:
-                        # dim_value can be 0 if unknown; treat as None-like
-                        dims.append(int(d.dim_value) if d.dim_value else 0)
-                    return dims
-            return None
+        graph = profiled.graph
+        if not graph.valid_profile:
+            raise ValueError("onnx-tool reported an invalid profiling result")
+        macs = float(graph.macs[0])
+        if not np.isfinite(macs) or macs < 0:
+            raise ValueError("onnx-tool returned an invalid MAC count")
 
-        def get_attr_int(node: Any, key: str, default: int) -> int:
-            for a in node.attribute:
-                if a.name == key:
-                    # ONNX stores ints in .i
-                    try:
-                        return int(a.i)
-                    except Exception:
-                        return default
-            return default
+        # onnx-tool uses its base Node class for unregistered ops and gives them 0 MACs.
+        # These cannot be treated as a complete model profile.
+        missing = sorted({node.op_type for node in graph.nodemap.values() if type(node) is Node})
+        result["unsupported_ops"] = missing
+        result["warnings"].extend(str(w.message) for w in caught)
+        result["raw_profiled_macs_total"] = macs
+        if missing:
+            result["status"] = "partial"
+            result["warnings"].append(
+                "Unregistered ONNX operators were counted as zero; reported MACs are incomplete."
+            )
+            return
 
-        macs_total = 0.0
-
-        for node in model.graph.node:
-            op = str(node.op_type).lower()
-
-            # -------------------------
-            # Conv: MACs = N*Hout*Wout*Cout*(Cin/group)*Kh*Kw
-            # Weight shape: [Cout, Cin/group, Kh, Kw] (2D conv)
-            # -------------------------
-            if op == "conv":
-                if len(node.input) < 2:
-                    continue
-
-                W = initializer_map.get(node.input[1])
-                if W is None:
-                    continue
-
-                out_shape = get_shape(node.output[0])
-                in_shape = get_shape(node.input[0])
-
-                if not out_shape or not in_shape:
-                    continue
-
-                # Expect NCHW in many ONNX convs; if NHWC appears, estimation will be off.
-                # We use output shape directly for N*Hout*Wout*Cout.
-                if len(out_shape) < 4:
-                    continue
-
-                N = float(out_shape[0] or 1)
-                Cout = float(out_shape[1] or 0)
-                Hout = float(out_shape[2] or 0)
-                Wout = float(out_shape[3] or 0)
-
-                if Cout == 0 or Hout == 0 or Wout == 0:
-                    continue
-
-                groups = get_attr_int(node, "group", 1)
-                groups = max(1, int(groups))
-
-                # W: [Cout, Cin_per_group, Kh, Kw]
-                if W.ndim < 4:
-                    continue
-                Cin_per_group = float(W.shape[1])
-                Kh = float(W.shape[2])
-                Kw = float(W.shape[3])
-
-                macs = N * Hout * Wout * Cout * Cin_per_group * Kh * Kw
-                macs_total += macs
-                continue
-
-            # -------------------------
-            # MatMul: MACs = M*N*K for (M,K) x (K,N)
-            # -------------------------
-            if op == "matmul":
-                if len(node.input) < 2:
-                    continue
-                A = get_shape(node.input[0])
-                B = get_shape(node.input[1])
-                if not A or not B:
-                    continue
-                if len(A) != 2 or len(B) != 2:
-                    continue
-                M, K = float(A[0] or 0), float(A[1] or 0)
-                K2, N = float(B[0] or 0), float(B[1] or 0)
-                if M == 0 or K == 0 or N == 0 or K2 == 0:
-                    continue
-                if K != K2:
-                    continue
-                macs_total += M * N * K
-                continue
-
-            # -------------------------
-            # Gemm: like MatMul with optional bias; MACs ~ M*N*K
-            # Output shape can help; use input shapes when available.
-            # -------------------------
-            if op == "gemm":
-                if len(node.input) < 2:
-                    continue
-                A = get_shape(node.input[0])
-                B = get_shape(node.input[1])
-                if not A or not B:
-                    continue
-                if len(A) != 2 or len(B) != 2:
-                    continue
-                M, K = float(A[0] or 0), float(A[1] or 0)
-                K2, N = float(B[0] or 0), float(B[1] or 0)
-                if M == 0 or K == 0 or N == 0 or K2 == 0:
-                    continue
-                if K != K2:
-                    continue
-                macs_total += M * N * K
-                continue
-
-        batch = float(input_shape[0]) if input_shape and input_shape[0] else 1.0
-
-        return {
-            "macs_total": float(macs_total),
-            "macs_per_sample": float(macs_total / batch) if batch > 0 else float(macs_total),
-        }
+        result["macs_total"] = macs
+        result["macs_per_sample"] = macs / int(input_shape[0])
+        result["status"] = "complete"

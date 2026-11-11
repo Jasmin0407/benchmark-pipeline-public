@@ -198,7 +198,17 @@ class DeviceLoop:
     def _make_runner(self, dev: str):
         """Factory for backend-specific runner instances."""
         if self.backend in ("openvino", "ov"):
-            return OpenVinoRunner(self.model_path, device=dev)
+            settings = self.cfg.get("openvino") or {}
+            if not isinstance(settings, dict):
+                raise ValueError("openvino config must be a mapping")
+            cpu_only = dev.upper() == "CPU"
+            return OpenVinoRunner(
+                self.model_path, device=dev,
+                request_mode=settings.get("request_mode", "per_call"),
+                copy_outputs=settings.get("copy_outputs", False),
+                inference_num_threads=settings.get("inference_num_threads") if cpu_only else None,
+                num_streams=settings.get("num_streams") if cpu_only else None,
+            )
         if self.backend == "onnx":
             return OnnxRunner(self.model_path, device=dev)
         raise RuntimeError(f"Unsupported backend: {self.backend}")

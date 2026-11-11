@@ -64,6 +64,10 @@ class EnergyMeter:
         repeats: int,
         batch_size: int = 1,
         signal_duration_s: Optional[float] = None,
+        diagnostic_capture: Optional[Dict[str, int]] = None,
+        adaptive: bool = False,
+        min_duration_s: Optional[float] = None,
+        max_repeats: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Measure energy for a dedicated repeated-inference window.
 
@@ -97,6 +101,14 @@ class EnergyMeter:
             signal_duration_s=signal_duration_s,
         )
 
+        if not isinstance(adaptive, bool):
+            raise ValueError("adaptive must be a boolean")
+        if adaptive:
+            if min_duration_s is None or not math.isfinite(float(min_duration_s)) or float(min_duration_s) <= 0:
+                raise ValueError("min_duration_s must be finite and > 0 in adaptive mode")
+            if isinstance(max_repeats, bool) or not isinstance(max_repeats, int) or max_repeats < repeats:
+                raise ValueError("max_repeats must be an integer >= repeats in adaptive mode")
+
         if self._backend is not None:
             try:
                 backend_available = bool(self._backend.available())
@@ -117,8 +129,40 @@ class EnergyMeter:
             return self._unavailable_result(f"Energy counter could not be read: {exc}")
         backend_start_time_s = self._backend_sample_time_s()
 
-        for _ in range(repeats):
-            fn()
+        actual_repeats = 0
+        inference_loop_start_s = self._clock() if adaptive else None
+        if diagnostic_capture is not None:
+            # Phase 5: the optional trace records every call and every gap.
+            # Counter reads remain outside the energy_start/energy_end window.
+            # NO print, I/O or other instrumentation when diagnostics are off.
+            call_durations_ns: list[int] = []
+            call_gaps_ns: list[int] = []
+            diagnostic_capture["energy_start"] = time.perf_counter_ns()
+            previous_end = diagnostic_capture["energy_start"]
+            try:
+                for _ in range(max_repeats if adaptive else repeats):
+                    before = time.perf_counter_ns()
+                    call_gaps_ns.append(before - previous_end)
+                    try:
+                        fn()
+                    finally:
+                        after = time.perf_counter_ns()
+                        call_durations_ns.append(after - before)
+                        previous_end = after
+                        actual_repeats += 1
+                    if adaptive and actual_repeats >= repeats and self._clock() - inference_loop_start_s >= min_duration_s:
+                        break
+            finally:
+                diagnostic_capture["energy_end"] = time.perf_counter_ns()
+                diagnostic_capture["call_durations_ns"] = call_durations_ns
+                diagnostic_capture["call_gaps_ns"] = call_gaps_ns
+                diagnostic_capture["measurement_is_instrumented"] = True
+        else:
+            for _ in range(max_repeats if adaptive else repeats):
+                fn()
+                actual_repeats += 1
+                if adaptive and actual_repeats >= repeats and self._clock() - inference_loop_start_s >= min_duration_s:
+                    break
 
         try:
             end_energy_j = self._read_energy("end")
@@ -146,7 +190,7 @@ class EnergyMeter:
                 duration_s = backend_duration_s
                 duration_source = "backend_counter"
 
-        energy_per_inference_j = total_energy_j / repeats
+        energy_per_inference_j = total_energy_j / actual_repeats
         energy_per_sample_j = energy_per_inference_j / batch_size
         average_power_w = total_energy_j / duration_s
 
@@ -158,8 +202,18 @@ class EnergyMeter:
             "duration_s": duration_s,
             "duration_source": duration_source,
             "wall_clock_duration_s": wall_clock_duration_s,
-            "inference_count": repeats,
+            "inference_count": actual_repeats,
         }
+
+        if adaptive:
+            result.update({
+                "adaptive": True,
+                "min_duration_target_s": float(min_duration_s),
+                "minimum_duration_met": wall_clock_duration_s >= float(min_duration_s),
+                "min_duration_clock": "wall_clock",
+                "max_repeats_reached": actual_repeats >= max_repeats,
+                "backend_duration_meets_min": (duration_s >= float(min_duration_s)),
+            })
 
         if signal_duration_s is not None:
             result["energy_per_signal_s_j"] = (

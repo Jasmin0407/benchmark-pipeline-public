@@ -21,6 +21,8 @@ Design notes
 from __future__ import annotations
 
 import time
+import threading
+from bisect import bisect_left
 from typing import Any, Callable, Dict, Optional
 
 import numpy as np
@@ -151,6 +153,7 @@ class MemoryMeter:
         interval_s: float,
         t0_perf: float,
         timestamps_raw_s: list[float],
+        diagnostic_sample_times_ns: Optional[list[int]] = None,
     ) -> None:
         """
         Sample RSS for a fixed duration using a drift-corrected schedule.
@@ -160,6 +163,8 @@ class MemoryMeter:
 
         while time.perf_counter() < end_time:
             now_perf = time.perf_counter()
+            if diagnostic_sample_times_ns is not None:
+                diagnostic_sample_times_ns.append(time.perf_counter_ns())
             rss = self._sample_rss()
 
             self.samples_rss.append(rss)
@@ -183,6 +188,8 @@ class MemoryMeter:
         post_delay_s: float = 2.0,
         mode: str = "static",
         dynamic_infer_s: Optional[float] = None,
+        diagnostics: Optional[Dict[str, Any]] = None,
+        sampling_strategy: str = "inline",
     ) -> Dict[str, Any]:
         """
         Measure RSS over time around an inference function.
@@ -195,6 +202,8 @@ class MemoryMeter:
         """
         if mode not in ("static", "dynamic"):
             raise ValueError("mode must be 'static' or 'dynamic'")
+        if sampling_strategy not in ("inline", "threaded"):
+            raise ValueError("sampling_strategy must be 'inline' or 'threaded'")
 
         repeats = max(1, int(repeats))
         pre_roll_s = max(0.0, float(pre_roll_s))
@@ -205,45 +214,132 @@ class MemoryMeter:
 
         self.samples_rss.clear()
         timestamps_raw_s: list[float] = []
+        diag_times_ns: Optional[list[int]] = [] if diagnostics is not None else None
 
         self._rss_start = self._sample_rss()
         self._rss_peak = self._rss_start
 
         interval_s = 1.0 / max(float(self.sample_hz), 1.0)
         t0_perf = time.perf_counter()
+        if diagnostics is not None:
+            diagnostics["resource_memory_start"] = time.perf_counter_ns()
 
         infer_start_idx = 0
         infer_end_idx = 0
         infer_start_perf = t0_perf
         infer_end_perf = t0_perf
 
-        if mode == "static":
-            self._run_sampling_window(pre_roll_s, interval_s, t0_perf, timestamps_raw_s)
+        cpu_start_s = None
+        cpu_end_s = None
+        cpu_start_wall = None
+        cpu_end_wall = None
+
+        def read_process_cpu_s():
+            t = self._process.cpu_times()
+            return float(t.user + t.system)
+
+        if sampling_strategy == "threaded":
+            # Dedicated sampler: inference runs only in the calling thread. The
+            # sampler is owned by this method and *always* joined before reading
+            # the buffered series. A failed sampler is never silently ignored.
+            stopped = threading.Event()
+            failures = []
+            abs_sample_times = []
+
+            def sample_background():
+                next_tick = time.perf_counter()
+                try:
+                    while not stopped.is_set():
+                        now = time.perf_counter()
+                        rss = self._sample_rss()
+                        self.samples_rss.append(rss)
+                        abs_sample_times.append(now)
+                        timestamps_raw_s.append(now - t0_perf)
+                        if diag_times_ns is not None:
+                            diag_times_ns.append(time.perf_counter_ns())
+                        self._rss_peak = max(self._rss_peak, rss)
+                        next_tick += interval_s
+                        # Avoid catch-up bursts after scheduler stalls.
+                        next_tick = max(next_tick, time.perf_counter())
+                        stopped.wait(max(0.0, next_tick - time.perf_counter()))
+                except BaseException as exc:
+                    failures.append(exc)
+                    stopped.set()
+
+            sampler = threading.Thread(target=sample_background, name="IndependentRSS", daemon=True)
+            sampler.start()
+            try:
+                time.sleep(pre_roll_s)
+                infer_start_perf = time.perf_counter()
+                if diagnostics is not None:
+                    cpu_start_s = read_process_cpu_s()
+                    cpu_start_wall = time.perf_counter()
+                    diagnostics["inference_start"] = time.perf_counter_ns()
+                if mode == "static":
+                    for _ in range(repeats):
+                        fn()
+                else:
+                    target = infer_start_perf + (pre_roll_s if dynamic_infer_s is None else dynamic_infer_s)
+                    while time.perf_counter() < target:
+                        fn()
+                infer_end_perf = time.perf_counter()
+                if diagnostics is not None:
+                    diagnostics["inference_end"] = time.perf_counter_ns()
+                    cpu_end_wall = time.perf_counter()
+                    cpu_end_s = read_process_cpu_s()
+                inference_duration_s = max(0.0, infer_end_perf - infer_start_perf)
+                time.sleep(post_delay_s)
+            finally:
+                stopped.set()
+                sampler.join(timeout=5.0)
+                if sampler.is_alive():
+                    raise RuntimeError("Independent RSS sampler did not terminate")
+                if failures:
+                    raise RuntimeError("Independent RSS sampler failed") from failures[0]
+            infer_start_idx = bisect_left(abs_sample_times, infer_start_perf)
+            infer_end_idx = bisect_left(abs_sample_times, infer_end_perf)
+
+        elif mode == "static":
+            self._run_sampling_window(pre_roll_s, interval_s, t0_perf, timestamps_raw_s, diag_times_ns)
 
             infer_start_idx = len(self.samples_rss)
             infer_start_perf = time.perf_counter()
+            if diagnostics is not None:
+                cpu_start_s = read_process_cpu_s()
+                cpu_start_wall = time.perf_counter()
+                diagnostics["inference_start"] = time.perf_counter_ns()
 
             for _ in range(repeats):
                 fn()
 
             infer_end_perf = time.perf_counter()
+            if diagnostics is not None:
+                diagnostics["inference_end"] = time.perf_counter_ns()
+                cpu_end_wall = time.perf_counter()
+                cpu_end_s = read_process_cpu_s()
             inference_duration_s = float(max(0.0, infer_end_perf - infer_start_perf))
 
+            if diag_times_ns is not None:
+                diag_times_ns.append(time.perf_counter_ns())
             rss_end_inf = self._sample_rss()
             self.samples_rss.append(rss_end_inf)
             timestamps_raw_s.append(float(time.perf_counter() - t0_perf))
             self._rss_peak = max(self._rss_peak, rss_end_inf)
 
             infer_end_idx = len(self.samples_rss)
-            self._run_sampling_window(post_delay_s, interval_s, t0_perf, timestamps_raw_s)
+            self._run_sampling_window(post_delay_s, interval_s, t0_perf, timestamps_raw_s, diag_times_ns)
 
         else:
-            self._run_sampling_window(pre_roll_s, interval_s, t0_perf, timestamps_raw_s)
+            self._run_sampling_window(pre_roll_s, interval_s, t0_perf, timestamps_raw_s, diag_times_ns)
 
             infer_start_idx = len(self.samples_rss)
             infer_window_s = pre_roll_s if dynamic_infer_s is None else dynamic_infer_s
 
             infer_start_perf = time.perf_counter()
+            if diagnostics is not None:
+                cpu_start_s = read_process_cpu_s()
+                cpu_start_wall = time.perf_counter()
+                diagnostics["inference_start"] = time.perf_counter_ns()
             infer_end_target = infer_start_perf + infer_window_s
             next_tick = time.perf_counter()
 
@@ -251,6 +347,8 @@ class MemoryMeter:
                 fn()
 
                 now_perf = time.perf_counter()
+                if diag_times_ns is not None:
+                    diag_times_ns.append(time.perf_counter_ns())
                 rss = self._sample_rss()
                 self.samples_rss.append(rss)
                 timestamps_raw_s.append(float(now_perf - t0_perf))
@@ -261,12 +359,31 @@ class MemoryMeter:
                 time.sleep(sleep_time)
 
             infer_end_perf = time.perf_counter()
+            if diagnostics is not None:
+                diagnostics["inference_end"] = time.perf_counter_ns()
+                cpu_end_wall = time.perf_counter()
+                cpu_end_s = read_process_cpu_s()
             inference_duration_s = float(max(0.0, infer_end_perf - infer_start_perf))
             infer_end_idx = len(self.samples_rss)
 
-            self._run_sampling_window(post_delay_s, interval_s, t0_perf, timestamps_raw_s)
+            self._run_sampling_window(post_delay_s, interval_s, t0_perf, timestamps_raw_s, diag_times_ns)
 
         measure_end_perf = time.perf_counter()
+        if diagnostics is not None:
+            diagnostics["resource_memory_end"] = time.perf_counter_ns()
+            diagnostics["sample_times_ns"] = diag_times_ns
+            diagnostics["rss_bytes"] = list(self.samples_rss)
+            diagnostics["clock"] = "perf_counter_ns"
+            diagnostics["stop_reason"] = "measurement_completed"
+            if cpu_start_s is not None and cpu_end_s is not None and cpu_end_wall > cpu_start_wall:
+                cpu_delta = max(0.0, cpu_end_s - cpu_start_s)
+                wall_delta = cpu_end_wall - cpu_start_wall
+                diagnostics["cpu_time_inference"] = {
+                    "cpu_s": cpu_delta, "wall_s": wall_delta,
+                    "cpu_core_util": cpu_delta / wall_delta,
+                    "scope": "inference_window", "clock": "perf_counter",
+                    "note": "Process CPU time on same inference pass; may include sampler-thread CPU time.",
+                }
         duration_s = float(max(0.0, measure_end_perf - t0_perf))
 
         infer_start_time_raw_s = float(max(0.0, infer_start_perf - t0_perf))
@@ -308,6 +425,10 @@ class MemoryMeter:
             "infer_end_idx": int(infer_end_idx),
             "infer_start_time_raw_s": float(round(infer_start_time_raw_s, 6)),
             "infer_end_time_raw_s": float(round(infer_end_time_raw_s, 6)),
+            # Internal alignment coordinates on the process-wide perf_counter clock.
+            # These are *not* the per-meter relative raw timestamps above.
+            "infer_start_perf_s": float(infer_start_perf),
+            "infer_end_perf_s": float(infer_end_perf),
             "infer_start_time_s": 0.0,
             "infer_end_time_s": float(round(inference_duration_s, 6)),
             "rss_samples": list(self.samples_rss),
@@ -317,6 +438,8 @@ class MemoryMeter:
             "mode": str(mode),
         }
 
+        if sampling_strategy != "inline":
+            result["sampling_strategy"] = sampling_strategy
         if mode == "dynamic" and dynamic_infer_s is not None:
             result["dynamic_infer_s"] = float(dynamic_infer_s)
 

@@ -212,7 +212,16 @@ def main(
 
         elif backend == "openvino":
             from bench.core.runner.openvino_runner import OpenVinoRunner  # lazy import
-            runner = OpenVinoRunner(per_dev_cfg["model"]["path"], dev)
+            settings = per_dev_cfg.get("openvino") or {}
+            if not isinstance(settings, dict):
+                raise ValueError("openvino config must be a mapping")
+            runner = OpenVinoRunner(
+                per_dev_cfg["model"]["path"], dev,
+                request_mode=settings.get("request_mode", "per_call"),
+                copy_outputs=settings.get("copy_outputs", False),
+                inference_num_threads=settings.get("inference_num_threads") if dev.upper() == "CPU" else None,
+                num_streams=settings.get("num_streams") if dev.upper() == "CPU" else None,
+            )
 
         elif backend in ("tensorrt", "trt"):
             if TensorRTRunner is None:
@@ -242,7 +251,12 @@ def main(
     # ------------------------------------------------------------------
     # Model-level metrics (once per run)
     # ------------------------------------------------------------------
-    meter_backend = "onnx" if backend in ("tensorrt", "trt") else backend
+    meter_backend = (
+        "onnx"
+        if backend in ("tensorrt", "trt")
+        or (backend == "openvino" and str(cfg["model"]["path"]).lower().endswith(".onnx"))
+        else backend
+    )
 
     macs_result = MacsMeter(meter_backend).analyze(
         cfg["model"]["path"],
@@ -276,6 +290,9 @@ def main(
                 input_num_samples=input_num_samples,
                 input_duration_s=input_duration_s,
                 parameters=size_result.get("parameters_total"),
+                parameters_trainable=size_result.get("parameters_trainable"),
+                initializer_elements=size_result.get("initializer_elements"),
+                parameter_count_kind=size_result.get("parameter_count_kind"),
                 size_on_disk_bytes=size_result.get("total_on_disk_bytes"),
             ),
             metrics=MetricsSchema(

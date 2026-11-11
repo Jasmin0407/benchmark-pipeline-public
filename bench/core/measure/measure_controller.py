@@ -14,12 +14,14 @@ Single source of truth for iteration counts:
 """
 
 import os
+import time
 from time import sleep
 from typing import Any, Dict, List, Optional
 
 import numpy as np
 
 from bench.core.metrics.cpu_meter import CpuMeter
+from bench.core.measure.measurement_diagnostics import build_measurement_diagnostics
 from bench.core.metrics.energy_backend_factory import create_energy_backend
 from bench.core.metrics.energy_baseline import measure_and_apply_idle_baseline
 from bench.core.metrics.energy_meter import EnergyMeter
@@ -68,6 +70,10 @@ class MeasureController:
         self.sample_hz = int(_deep_get(cfg, ["metrics", "sampler_hz"], 75))
         self.warmups = int(_deep_get(cfg, ["run", "warmups"], 10))
         self.repeats = int(_deep_get(cfg, ["run", "repeats"], 100))
+        diagnostics_enabled = _deep_get(cfg, ["diagnostics", "enabled"], False)
+        if not isinstance(diagnostics_enabled, bool):
+            raise ValueError("diagnostics.enabled must be a boolean")
+        self.diagnostics_enabled = diagnostics_enabled
 
         self.pre_roll_s = float(_deep_get(cfg, ["metrics", "pre_roll_s"], 5.0))
         self.post_delay_s = float(_deep_get(cfg, ["metrics", "post_delay_s"], 2.0))
@@ -81,6 +87,9 @@ class MeasureController:
         self.timing_meter = TimingMeter(warmups=self.warmups, repeats=self.repeats)
         self.cpu_meter = CpuMeter(sample_hz=self.sample_hz)
         self.mem_meter = MemoryMeter(sample_hz=self.sample_hz)
+        self.memory_sampling_strategy = str(_deep_get(cfg, ["metrics", "memory_sampling_strategy"], "inline"))
+        if self.memory_sampling_strategy not in ("inline", "threaded"):
+            raise ValueError("metrics.memory_sampling_strategy must be inline or threaded")
 
         gpu_hz_cfg = _deep_get(cfg, ["metrics", "gpu_sampler_hz"], min(self.sample_hz, 10))
         self.gpu_meter = JetsonGpuMeter(sample_hz=int(gpu_hz_cfg))
@@ -94,6 +103,9 @@ class MeasureController:
         self.energy_max_repeats = int(
             _deep_get(cfg, ["metrics", "energy", "max_repeats"], 10000)
         )
+        self.energy_adaptive = _deep_get(cfg, ["metrics", "energy", "adaptive"], False)
+        if not isinstance(self.energy_adaptive, bool):
+            raise ValueError("metrics.energy.adaptive must be boolean")
         baseline_cfg = _deep_get(
             cfg,
             ["metrics", "energy", "baseline_correction"],
@@ -180,7 +192,7 @@ class MeasureController:
 
     @staticmethod
     def _build_cpu_audit_consistency_note(cpu_result: Dict[str, Any]) -> str:
-        cpu_time = cpu_result.get("cpu_time") or {}
+        cpu_time = cpu_result.get("cpu_time_inference") or {}
         cpu_core_util = cpu_time.get("cpu_core_util")
         sampled_cores = cpu_result.get("core_util_mean_cores")
 
@@ -276,7 +288,13 @@ class MeasureController:
         def _infer_once() -> None:
             runner.infer(dummy_input)
 
+        # Phase 5: timing-pass bounds are diagnostic only, never part of
+        # the regular latency samples or the unchanged inference loop.
+        if self.diagnostics_enabled:
+            timing_start_ns = time.perf_counter_ns()
         timing_stats = self.timing_meter.measure(_infer_once)
+        if self.diagnostics_enabled:
+            timing_end_ns = time.perf_counter_ns()
         stats = {
             "mean": float(timing_stats.get("mean") or 0.0),
             "p50": float(timing_stats.get("p50") or 0.0),
@@ -303,30 +321,59 @@ class MeasureController:
         if self.gpu_meter.available():
             self.gpu_meter.start()
 
-        self.cpu_meter.start()
+        # Phase 3: event capture is opt-in. The normal path has the exact same
+        # sampler and inference calls, with no extra clock reads or trace copies.
+        diagnostic_events = {} if self.diagnostics_enabled else None
+        diagnostic_memory = {} if self.diagnostics_enabled else None
+        if self.diagnostics_enabled:
+            diagnostic_events["timing_start"] = timing_start_ns
+            diagnostic_events["timing_end"] = timing_end_ns
+            diagnostic_events["resource_start"] = time.perf_counter_ns()
+            self.cpu_meter.start(diagnostics_enabled=True)
+        else:
+            self.cpu_meter.start()
         try:
-            mem_result = self.mem_meter.measure(
-                fn=_measure_once,
-                repeats=1,
-                pre_roll_s=self.pre_roll_s,
-                post_delay_s=self.post_delay_s,
-                mode=self.memory_mode,
-                dynamic_infer_s=self.dynamic_infer_s,
-            )
+            memory_kwargs = {
+                "fn": _measure_once,
+                "repeats": 1,
+                "pre_roll_s": self.pre_roll_s,
+                "post_delay_s": self.post_delay_s,
+                "mode": self.memory_mode,
+                "dynamic_infer_s": self.dynamic_infer_s,
+                "sampling_strategy": self.memory_sampling_strategy,
+            }
+            if self.diagnostics_enabled:
+                memory_kwargs["diagnostics"] = diagnostic_memory
+            mem_result = self.mem_meter.measure(**memory_kwargs)
         finally:
             self.cpu_meter.stop()
+            if self.diagnostics_enabled:
+                diagnostic_events["resource_end"] = time.perf_counter_ns()
 
         if self.gpu_meter.available():
             self.gpu_meter.stop()
             gpu_block = self.gpu_meter.summary()
 
+        # Memory and CPU are independent samplers. RSS indices are not CPU
+        # indices. Both meters use time.perf_counter(), but store relative
+        # timestamps with different origins: use absolute perf_counter bounds.
         cpu_result = self.cpu_meter.summary(
-            infer_start_idx=mem_result.get("infer_start_idx", 0),
-            infer_end_idx=mem_result.get("infer_end_idx", 0),
+            time_start_perf_s=mem_result.get("infer_start_perf_s"),
+            time_end_perf_s=mem_result.get("infer_end_perf_s"),
             scope="inference_window",
             scope_label="cpu_inference_window",
         )
-        cpu_result["cpu_audit_consistency_note"] = self._build_cpu_audit_consistency_note(cpu_result)
+        if (mem_result.get("infer_start_perf_s") is None or
+                mem_result.get("infer_end_perf_s") is None):
+            # No legacy index fallback: it would silently reintroduce H1.
+            cpu_result["valid"] = False
+            cpu_result["invalid_reason"] = "missing_shared_perf_counter_window"
+        if self.diagnostics_enabled:
+            cpu_result["cpu_time_inference"] = diagnostic_memory.get("cpu_time_inference")
+            cpu_result["cpu_audit_consistency_note"] = self._build_cpu_audit_consistency_note(cpu_result)
+            cpu_result["cpu_audit_comparison_scope"] = "inference_window" if cpu_result["cpu_time_inference"] else "unavailable"
+        else:
+            cpu_result["cpu_audit_consistency_note"] = "insufficient_data"
 
         duration_fields = self._resolve_duration_fields(mem_result)
 
@@ -433,6 +480,7 @@ class MeasureController:
             "rss_samples": mem_result.get("rss_samples", []),
             "sample_hz": float(mem_result.get("sample_hz", self.sample_hz)),
             "mode": mem_result.get("mode", self.memory_mode),
+            "sampling_strategy": mem_result.get("sampling_strategy", "inline"),
         }
 
         gpu_util = gpu_block.get("gpu_utilization_pct") if isinstance(gpu_block, dict) else None
@@ -440,6 +488,7 @@ class MeasureController:
         # Energy is intentionally measured last. The dedicated inference loop
         # must not contribute timing samples or influence CPU/memory metrics.
         energy_result = None
+        diagnostic_energy = None
         if self.energy_enabled:
             energy_repeats = determine_energy_repeats(
                 mean_inference_ms=mean_ms,
@@ -448,12 +497,25 @@ class MeasureController:
                 max_repeats=self.energy_max_repeats,
             )
             assert self.energy_meter is not None
-            energy_result = self.energy_meter.measure(
-                fn=_measure_once,
-                repeats=energy_repeats,
-                batch_size=batch_size,
-                signal_duration_s=input_duration_s,
-            )
+            energy_kwargs = {
+                "fn": _measure_once,
+                "repeats": energy_repeats,
+                "batch_size": batch_size,
+                "signal_duration_s": input_duration_s,
+            }
+            if self.energy_adaptive:
+                energy_kwargs.update(adaptive=True, min_duration_s=self.energy_min_duration_s,
+                                     max_repeats=self.energy_max_repeats)
+            diagnostic_energy = {} if self.diagnostics_enabled else None
+            if self.diagnostics_enabled:
+                diagnostic_events["energy_call_start"] = time.perf_counter_ns()
+                energy_kwargs["diagnostic_capture"] = diagnostic_energy
+            try:
+                energy_result = self.energy_meter.measure(**energy_kwargs)
+            finally:
+                if self.diagnostics_enabled:
+                    diagnostic_events["energy_call_end"] = time.perf_counter_ns()
+                    diagnostic_events.update(diagnostic_energy)
 
             if self.energy_baseline_enabled:
                 baseline_result = measure_and_apply_idle_baseline(
@@ -502,7 +564,53 @@ class MeasureController:
         if self.energy_enabled:
             metrics_block["energy"] = energy_result
 
-        return {
+        # Diagnostic traces are placed at the top level only when requested.
+        # They do not alter normal schema fields or production summaries.
+        diagnostic_block = None
+        if self.diagnostics_enabled:
+            for name in ("resource_memory_start", "inference_start",
+                         "inference_end", "resource_memory_end"):
+                if name in diagnostic_memory:
+                    diagnostic_events[name] = diagnostic_memory[name]
+            diagnostic_block = build_measurement_diagnostics(
+                events_ns=diagnostic_events,
+                cpu_snapshot=self.cpu_meter.snapshot_diagnostics(),
+                memory_snapshot=diagnostic_memory,
+                sample_hz=self.sample_hz,
+                device=str(_deep_get(self.cfg, ["device", "target"], "unknown")),
+                energy_available=(energy_result.get("available") if isinstance(energy_result, dict) else None),
+            )
+            # Phase 5: distinguish the timed model calls from gaps between
+            # calls and from counter acquisition outside the inference loop.
+            if isinstance(diagnostic_energy, dict):
+                durations = diagnostic_energy.get("call_durations_ns") or []
+                gaps = diagnostic_energy.get("call_gaps_ns") or []
+                loop_start = diagnostic_energy.get("energy_start")
+                loop_end = diagnostic_energy.get("energy_end")
+                loop_ns = (loop_end - loop_start) if (isinstance(loop_start, int)
+                          and isinstance(loop_end, int) and loop_end >= loop_start) else None
+                call_sum = sum(durations)
+                diagnostic_block["energy"]["call_trace"] = {
+                    "n_calls_instrumented": len(durations),
+                    "n_calls_reported": (energy_result.get("inference_count")
+                                         if isinstance(energy_result, dict) else None),
+                    "call_durations_ns": list(durations),
+                    "call_gaps_ns": list(gaps),
+                    "call_sum_s": call_sum / 1e9,
+                    "call_mean_ms": (call_sum / len(durations) / 1e6 if durations else None),
+                    "loop_s": (loop_ns / 1e9 if loop_ns is not None else None),
+                    "non_call_s": ((loop_ns - call_sum) / 1e9 if loop_ns is not None else None),
+                    "measurement_is_instrumented": diagnostic_energy.get("measurement_is_instrumented", False),
+                    "scope_note": "Separate energy pass; per-call clocks add small overhead. No energy-counter reads within the timed loop.",
+                }
+            diagnostic_block["cpu_audit_scope"] = {
+                "sample_window": "inference_only",
+                "process_cpu_time_window": "inference_window" if cpu_result.get("cpu_time_inference") else "unavailable",
+                "direct_comparison_valid": bool(cpu_result.get("cpu_time_inference")),
+                "reason": "inference-matched audit" if cpu_result.get("cpu_time_inference") else "unavailable",
+            }
+
+        result = {
             "actual_input_shape": actual_input_shape,
             "input_num_samples": input_num_samples,
             "input_fs_hz": fs_hz,
@@ -518,3 +626,6 @@ class MeasureController:
             "thread_config": thread_config,
             "metrics": metrics_block,
         }
+        if diagnostic_block is not None:
+            result["diagnostics"] = diagnostic_block
+        return result

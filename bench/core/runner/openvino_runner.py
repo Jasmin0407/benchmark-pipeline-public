@@ -34,11 +34,29 @@ class OpenVinoRunner(BaseRunner):
 
     COMPILE_TIMEOUT = 30  # seconds; compilation can be slow (especially on NPU)
 
-    def __init__(self, model_path: str, device: str = "CPU") -> None:
+    def __init__(self, model_path: str, device: str = "CPU", *,
+                 request_mode: str = "per_call",
+                 copy_outputs: bool = False,
+                 inference_num_threads: Optional[int] = None,
+                 num_streams: Optional[int] = None) -> None:
         super().__init__(model_path, device)
         self.core: ov.Core = ov.Core()
         self.compiled_model: Optional[ov.CompiledModel] = None
         self.input_layer = None
+        if request_mode not in ("per_call", "reuse"):
+            raise ValueError("request_mode must be per_call or reuse")
+        if not isinstance(copy_outputs, bool):
+            raise ValueError("copy_outputs must be a boolean")
+        self.request_mode = request_mode
+        # A reused request overwrites its output buffers on the next call.
+        self.copy_outputs = copy_outputs or request_mode == "reuse"
+        self._reuse_request = None
+        self.inference_num_threads = inference_num_threads
+        self.num_streams = num_streams
+        for name, value in (("inference_num_threads", inference_num_threads), ("num_streams", num_streams)):
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
+                raise ValueError(f"{name} must be a positive integer or None")
+        self.applied_ov_properties = {}
 
         # Internal compilation error capture (threaded compile)
         self._compile_error: Optional[BaseException] = None
@@ -89,10 +107,23 @@ class OpenVinoRunner(BaseRunner):
                 "Please export a fully static ONNX/IR model for NPU execution."
             )
 
+        # Apply explicit CPU-specific settings only if requested. Do not
+        # silently interpret run.threads as an OpenVINO backend thread cap.
+        compile_props = {}
+        if self.inference_num_threads is not None:
+            if dev != "CPU":
+                raise ValueError("inference_num_threads is supported here only for CPU")
+            compile_props["INFERENCE_NUM_THREADS"] = self.inference_num_threads
+        if self.num_streams is not None:
+            if dev != "CPU":
+                raise ValueError("num_streams is supported here only for CPU")
+            compile_props["NUM_STREAMS"] = self.num_streams
+
         # Compile with timeout (safety net)
         def _compile() -> None:
             try:
-                self.compiled_model = self.core.compile_model(model, dev)
+                self.compiled_model = (self.core.compile_model(model, dev, compile_props)
+                                       if compile_props else self.core.compile_model(model, dev))
             except Exception as exc:
                 self._compile_error = exc
 
@@ -113,6 +144,14 @@ class OpenVinoRunner(BaseRunner):
             raise RuntimeError(f"OpenVINO compilation produced no compiled_model (Device={dev})")
 
         self.input_layer = self.compiled_model.input(0)
+        self.applied_ov_properties = {}
+        for prop in ("INFERENCE_NUM_THREADS", "NUM_STREAMS", "EXECUTION_DEVICES"):
+            try:
+                self.applied_ov_properties[prop] = str(self.compiled_model.get_property(prop))
+            except Exception:
+                self.applied_ov_properties[prop] = None
+        if self.request_mode == "reuse":
+            self._reuse_request = self.compiled_model.create_infer_request()
 
         print(
             f"[OpenVinoRunner] Model loaded. Device={dev}, "
@@ -123,6 +162,7 @@ class OpenVinoRunner(BaseRunner):
         """Release compiled model resources."""
         self.compiled_model = None
         self.input_layer = None
+        self._reuse_request = None
         self._compile_error = None
 
     # -------------------------------------------------------------
@@ -229,7 +269,7 @@ class OpenVinoRunner(BaseRunner):
             raise RuntimeError("OpenVinoRunner: compiled_model not loaded. Call load() first.")
 
         inputs = self.prepare(input_spec or {})
-        req = self.compiled_model.create_infer_request()
+        req = (self._reuse_request if self.request_mode == "reuse" else self.compiled_model.create_infer_request())
 
         for _ in range(n):
             req.infer(inputs)
@@ -241,6 +281,22 @@ class OpenVinoRunner(BaseRunner):
         if self.compiled_model is None:
             raise RuntimeError("OpenVinoRunner: compiled_model not loaded. Call load() first.")
 
-        req = self.compiled_model.create_infer_request()
+        req = (self._reuse_request if self.request_mode == "reuse" else self.compiled_model.create_infer_request())
         req.infer(dummy_input)
-        return [req.get_tensor(out).data for out in self.compiled_model.outputs]
+        # Copies are essential in reuse mode: otherwise later infer() calls
+        # overwrite views returned by an earlier call.
+        return [np.array(req.get_tensor(out).data, copy=True) if self.copy_outputs
+                else req.get_tensor(out).data for out in self.compiled_model.outputs]
+
+    def get_thread_audit(self) -> Dict[str, Any]:
+        return {
+            "backend_thread_control_supported": True,
+            "applied_intra_op_threads": self.applied_ov_properties.get("INFERENCE_NUM_THREADS"),
+            "applied_inter_op_threads": None,
+            "provider_chain": ["OpenVINO"],
+            "active_provider": self.device,
+            "fallback_occurred": None,
+            "execution_mode": self.request_mode,
+            "openvino_num_streams": self.applied_ov_properties.get("NUM_STREAMS"),
+            "openvino_execution_devices": self.applied_ov_properties.get("EXECUTION_DEVICES"),
+        }
