@@ -58,6 +58,19 @@ class EnergyMeter:
                 return False
         return callable(self._energy_reader)
 
+    def close(self) -> None:
+        """Release an optional native energy backend after the complete energy phase.
+
+        Most existing backends have no dedicated resources and do not provide
+        ``close``.  The IGCL backend owns a persistent subprocess and does.
+        This method intentionally does not create a new lifecycle obligation
+        for legacy backends or alter measurement mathematics.
+        """
+        if self._backend is not None:
+            close_backend = getattr(self._backend, "close", None)
+            if callable(close_backend):
+                close_backend()
+
     def measure(
         self,
         fn: Callable[[], Any],

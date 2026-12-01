@@ -12,8 +12,11 @@ import platform
 import re
 from typing import Any, Dict, Iterable, List, Optional
 
+from bench.core.config.config_loader import validate_igcl_energy_settings
+
 from .energy_backend import EnergyBackend, EnergyBackendError
 from .jetson_energy_backend import JetsonEnergyBackend
+from .igcl_energy_backend import IgclEnergyBackend
 from .nvml_energy_backend import NvmlEnergyBackend
 from .rapl_energy_backend import RaplEnergyBackend
 from .windows_emi_energy_backend import WindowsEmiEnergyBackend
@@ -103,6 +106,12 @@ def create_energy_backend(cfg: Dict[str, Any]) -> EnergyBackend:
     energy_cfg = metrics.get("energy") if isinstance(metrics.get("energy"), dict) else {}
     requested = str(energy_cfg.get("backend", "auto")).strip().lower()
 
+    if requested == "igcl":
+        # Explicit opt-in only. Configuration/file checks do not initialize
+        # native IGCL or start the helper; that happens in available() during
+        # the dedicated energy pass. No fallback to NVML/EMI is permitted.
+        helper_path, device_id = validate_igcl_energy_settings(cfg)
+        return IgclEnergyBackend(helper_path=helper_path, device_id=device_id)
     if requested == "rapl":
         return RaplEnergyBackend()
     if requested in {"windows_emi", "emi"}:
@@ -116,7 +125,7 @@ def create_energy_backend(cfg: Dict[str, Any]) -> EnergyBackend:
     if requested != "auto":
         raise ValueError(
             "metrics.energy.backend must be one of: auto, windows_emi, rapl, nvml, "
-            "jetson_ina3221"
+            "jetson_ina3221, igcl"
         )
 
     target = _device_target(cfg)

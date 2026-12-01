@@ -184,6 +184,47 @@ def _write_csv(out_path: Path, run: RunSchema) -> None:
         "peak_ram_mb": float(peak_bytes) / 1e6 if peak_bytes is not None else None,
     }
 
+    # Phase P5: only opt-in IGCL runs receive additional energy columns.
+    # This leaves legacy (energy-disabled/EMI/NVML/RAPL/Jetson) CSV exports
+    # byte-for-byte equivalent in field names and ordering.
+    energy = _as_mapping(run.metrics.energy)
+    if str(energy.get("backend", "")).lower() == "igcl":
+        metadata = _as_mapping(energy.get("metadata"))
+        baseline = _as_mapping(energy.get("baseline_correction"))
+        available = energy.get("available") is True
+        # A missing/failed sensor is *not* a measured zero. Deliberately ignore
+        # any stale numeric fields in malformed unavailable payloads.
+        flat.update({
+            "energy_available": available,
+            "energy_backend": "igcl",
+            "energy_reason": None if available else (energy.get("reason") or "IGCL energy unavailable"),
+            "energy_measurement_scope": energy.get("measurement_scope"),
+            "energy_primary_domain": energy.get("primary_domain") or metadata.get("primary_domain"),
+            "energy_total_j": energy.get("total_energy_j") if available else None,
+            "energy_average_power_w": energy.get("average_power_w") if available else None,
+            "energy_duration_s": energy.get("duration_s") if available else None,
+            "energy_duration_source": energy.get("duration_source") if available else None,
+            "energy_inference_count": energy.get("inference_count") if available else None,
+            "energy_per_inference_j": energy.get("energy_per_inference_j") if available else None,
+            "energy_per_sample_j": energy.get("energy_per_sample_j") if available else None,
+            "energy_baseline_correction_valid": baseline.get("correction_valid") if available else None,
+            "energy_baseline_adjusted_j": (
+                energy.get("baseline_adjusted_energy_j")
+                if available and baseline.get("correction_valid") is True else None
+            ),
+            "energy_sensor": metadata.get("sensor", "gpuEnergyCounter") if available else None,
+            "energy_api": metadata.get("api") if available else None,
+            "energy_telemetry_version": metadata.get("telemetry_version") if available else None,
+            "energy_adapter_id": metadata.get("adapter_id") if available else None,
+            "energy_vendor_id": metadata.get("vendor_id") if available else None,
+            "energy_device_id": metadata.get("device_id") if available else None,
+            "energy_timestamp_source": metadata.get("timestamp_source") if available else None,
+            "energy_process_attribution": metadata.get("process_attribution") if available else None,
+            "energy_execution_device_match_validated": (
+                metadata.get("execution_device_match_validated") if available else None
+            ),
+        })
+
     pd.DataFrame([flat]).to_csv(out_path, index=False)
 
 

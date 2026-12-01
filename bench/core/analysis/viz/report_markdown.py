@@ -185,6 +185,83 @@ def _append_metric_sections(lines: List[str], results: Dict[str, Any]) -> None:
     )
 
 
+def _append_igcl_energy_section(lines: List[str], results: Dict[str, Any]) -> None:
+    """Explain IGCL chip-energy scope without treating unavailable as zero.
+
+    Older backend reports are intentionally unaffected. This section consumes
+    the persisted JSON shape, not unverified process/whole-system estimates.
+    """
+    metrics = results.get("metrics") or {}
+    energy = metrics.get("energy") if isinstance(metrics, dict) else None
+    if not isinstance(energy, dict) or str(energy.get("backend", "")).lower() != "igcl":
+        return
+
+    available = energy.get("available") is True
+    lines.append("\n### Energy – Intel IGCL V1 (GPU chip)\n")
+    lines.append(f"- **Measurement status**: `{'available' if available else 'unavailable'}`")
+    lines.append("- **Backend**: `igcl`")
+    if not available:
+        reason = str(energy.get("reason") or "IGCL energy unavailable").replace("\n", " ").replace("`", "'")
+        lines.append(f"- **Unavailable reason**: `{reason}`")
+        lines.append("- **Energy/power**: `not measured` (never interpret this as 0 J or 0 W)")
+        return
+
+    metadata = energy.get("metadata") or {}
+    metadata = metadata if isinstance(metadata, dict) else {}
+    baseline = energy.get("baseline_correction") or {}
+    baseline = baseline if isinstance(baseline, dict) else {}
+
+    for label, value in (
+        ("Measurement scope", energy.get("measurement_scope")),
+        ("Primary measurement domain", energy.get("primary_domain") or metadata.get("primary_domain")),
+        ("Sensor / API", f"{metadata.get('sensor') or 'gpuEnergyCounter'} / {metadata.get('api') or 'ctlPowerTelemetryGet'}"),
+        ("Telemetry version", metadata.get("telemetry_version")),
+        ("Measurement metadata status", metadata.get("measurement_status")),
+        ("Total GPU-chip energy (J, gross)", energy.get("total_energy_j")),
+        ("Mean GPU-chip power (W)", energy.get("average_power_w")),
+        ("Measurement duration (s)", energy.get("duration_s")),
+        ("Duration source", energy.get("duration_source")),
+        ("Dedicated inference count", energy.get("inference_count")),
+        ("Energy per inference (J)", energy.get("energy_per_inference_j")),
+        ("Energy per sample (J)", energy.get("energy_per_sample_j")),
+        ("Intel vendor / PCI device ID", f"{_fmt(metadata.get('vendor_id'))} / {_fmt(metadata.get('device_id'))}"),
+        ("Adapter ID", metadata.get("adapter_id")),
+        ("Adapter name", metadata.get("adapter_name")),
+        ("Driver version (raw)", metadata.get("driver_version_raw")),
+        ("Bridge / IGCL header version", f"{_fmt(metadata.get('bridge_version'))} / {_fmt(metadata.get('igcl_header_version'))}"),
+        ("Counter timestamp source", metadata.get("timestamp_source")),
+        ("Process-exclusive attribution", metadata.get("process_attribution", False)),
+        ("OpenVINO execution adapter match validated", metadata.get("execution_device_match_validated", False)),
+    ):
+        lines.append(f"- **{label}**: `{_fmt(value)}`")
+
+    if baseline.get("enabled"):
+        lines.append("\n#### Optional post-energy idle baseline\n")
+        lines.append(f"- **Baseline available**: `{_fmt(baseline.get('available'))}`")
+        if baseline.get("available") is True:
+            correction_valid = baseline.get("correction_valid") is True
+            lines.append(f"- **Correction mathematically valid**: `{correction_valid}`")
+            idle_power = baseline.get("baseline_power_w") or {}
+            idle_power = idle_power if isinstance(idle_power, dict) else {}
+            lines.append(f"- **Idle power mean (W)**: `{_fmt(idle_power.get('mean'))}`")
+            lines.append(f"- **Idle power variation CV (%)**: `{_fmt(idle_power.get('cv_pct'))}`")
+            lines.append(f"- **Estimated idle energy (J)**: `{_fmt(baseline.get('estimated_idle_energy_j'))}`")
+            lines.append(f"- **Baseline-corrected energy (J)**: `{_fmt(energy.get('baseline_adjusted_energy_j') if correction_valid else None)}`")
+            samples = baseline.get("samples") or []
+            if isinstance(samples, list):
+                stagnant = sum(isinstance(x, dict) and x.get("total_energy_j") == 0 for x in samples)
+                if stagnant:
+                    lines.append(f"- **Idle windows with zero reported counter increment**: `{stagnant} / {len(samples)}`")
+                    lines.append("- Note: Zero counter increment is **not** proof of zero physical GPU power.")
+            lines.append("- Note: A mathematically valid correction is not automatically a precise or calibrated baseline estimate.")
+        else:
+            reason = str(baseline.get("reason") or "Not measured").replace("\n", " ").replace("`", "'")
+            lines.append(f"- **Baseline unavailable reason**: `{reason}`")
+
+    lines.append("- **Scientific scope**: Intel driver-reported GPU-chip counter over the measurement window; "
+                 "not process-exclusive, not VRAM/system energy, and not additive to CPU package energy without a domain-overlap analysis.")
+
+
 def _append_common_sections(lines: List[str], results: Dict[str, Any]) -> None:
     meta = results.get("meta", {}) or {}
     model = results.get("model", {}) or {}
@@ -217,6 +294,7 @@ def _append_common_sections(lines: List[str], results: Dict[str, Any]) -> None:
         lines.append(f"- **Parameters**: `{_fmt(model.get('parameters'))}`")
 
     _append_metric_sections(lines, results)
+    _append_igcl_energy_section(lines, results)
 
     lines.append("\n## Config\n")
     if cfg.get("input"):

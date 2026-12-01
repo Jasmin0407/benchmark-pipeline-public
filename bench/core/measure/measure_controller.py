@@ -511,45 +511,55 @@ class MeasureController:
                 diagnostic_events["energy_call_start"] = time.perf_counter_ns()
                 energy_kwargs["diagnostic_capture"] = diagnostic_energy
             try:
-                energy_result = self.energy_meter.measure(**energy_kwargs)
-            finally:
-                if self.diagnostics_enabled:
-                    diagnostic_events["energy_call_end"] = time.perf_counter_ns()
-                    diagnostic_events.update(diagnostic_energy)
+                try:
+                    energy_result = self.energy_meter.measure(**energy_kwargs)
+                finally:
+                    if self.diagnostics_enabled:
+                        diagnostic_events["energy_call_end"] = time.perf_counter_ns()
+                        diagnostic_events.update(diagnostic_energy)
 
-            if self.energy_baseline_enabled:
-                baseline_result = measure_and_apply_idle_baseline(
-                    self.energy_meter,
-                    energy_result,
-                    duration_s=self.energy_baseline_duration_s,
-                    repetitions=self.energy_baseline_repetitions,
-                    batch_size=batch_size,
-                    signal_duration_s=input_duration_s,
-                )
-                energy_result["baseline_correction"] = baseline_result
+                if self.energy_baseline_enabled:
+                    baseline_result = measure_and_apply_idle_baseline(
+                        self.energy_meter,
+                        energy_result,
+                        duration_s=self.energy_baseline_duration_s,
+                        repetitions=self.energy_baseline_repetitions,
+                        batch_size=batch_size,
+                        signal_duration_s=input_duration_s,
+                    )
+                    energy_result["baseline_correction"] = baseline_result
 
-                if energy_result.get("available") is True:
-                    energy_result["gross_energy_j"] = energy_result.get("total_energy_j")
-                if baseline_result.get("available") is True:
-                    energy_result["baseline_adjusted_energy_j"] = baseline_result.get(
-                        "baseline_adjusted_energy_j"
-                    )
-                    energy_result[
-                        "baseline_adjusted_energy_per_inference_j"
-                    ] = baseline_result.get(
-                        "baseline_adjusted_energy_per_inference_j"
-                    )
-                    energy_result[
-                        "baseline_adjusted_energy_per_sample_j"
-                    ] = baseline_result.get(
-                        "baseline_adjusted_energy_per_sample_j"
-                    )
-                    if "baseline_adjusted_energy_per_signal_s_j" in baseline_result:
+                    if energy_result.get("available") is True:
+                        energy_result["gross_energy_j"] = energy_result.get("total_energy_j")
+                    if baseline_result.get("available") is True:
+                        energy_result["baseline_adjusted_energy_j"] = baseline_result.get(
+                            "baseline_adjusted_energy_j"
+                        )
                         energy_result[
-                            "baseline_adjusted_energy_per_signal_s_j"
-                        ] = baseline_result[
-                            "baseline_adjusted_energy_per_signal_s_j"
-                        ]
+                            "baseline_adjusted_energy_per_inference_j"
+                        ] = baseline_result.get(
+                            "baseline_adjusted_energy_per_inference_j"
+                        )
+                        energy_result[
+                            "baseline_adjusted_energy_per_sample_j"
+                        ] = baseline_result.get(
+                            "baseline_adjusted_energy_per_sample_j"
+                        )
+                        if "baseline_adjusted_energy_per_signal_s_j" in baseline_result:
+                            energy_result[
+                                "baseline_adjusted_energy_per_signal_s_j"
+                            ] = baseline_result[
+                                "baseline_adjusted_energy_per_signal_s_j"
+                            ]
+
+            finally:
+                # IGCL uses a persistent native child process. It must remain
+                # alive for both the gross and optional idle-baseline windows,
+                # then be released even if inference, READ or baseline fails.
+                # Legacy backends are unaffected (their close() is optional).
+                close_energy_meter = getattr(self.energy_meter, "close", None)
+                if callable(close_energy_meter):
+                    close_energy_meter()
 
         thread_config = self._build_thread_config(runner)
 

@@ -15,6 +15,9 @@ from __future__ import annotations
 
 import math
 import os
+import platform
+import re
+from pathlib import Path
 from copy import deepcopy
 from typing import Any, Dict, Optional
 
@@ -76,6 +79,50 @@ def _deep_merge(base: Dict[str, Any], new: Dict[str, Any]) -> Dict[str, Any]:
         else:
             base[k] = v
     return base
+
+
+def validate_igcl_energy_settings(cfg: Dict[str, Any]) -> tuple[str, str]:
+    """Validate explicit Intel IGCL selection before model execution.
+
+    The returned helper path is interpreted relative to the process working
+    directory (the repository root in the documented CLI invocation).
+    This function checks configuration and the local file only: it does NOT
+    launch the native helper, enumerate adapters, or perform GPU measurements.
+
+    The IGCL adapter is subsequently checked by IgclEnergyBackend.available().
+    Matching it to the OpenVINO execution device remains subject to the
+    hardware identity audit in P7; a device ID alone is not conclusive.
+    """
+    model = cfg.get("model") or {}
+    device = cfg.get("device") or {}
+    metrics = cfg.get("metrics") or {}
+    energy = metrics.get("energy") or {}
+
+    if energy.get("enabled") is not True:
+        raise ValueError("Invalid config: metrics.energy.backend=igcl requires metrics.energy.enabled=true")
+    if platform.system() != "Windows":
+        raise ValueError("Invalid config: metrics.energy.backend=igcl is supported only on Windows")
+    if not isinstance(model, dict) or str(model.get("backend", "")).strip().lower() != "openvino":
+        raise ValueError("Invalid config: metrics.energy.backend=igcl requires model.backend=openvino")
+    if not isinstance(device, dict) or not isinstance(device.get("target"), str) or device["target"].strip().upper() not in {"GPU", "GPU.0"}:
+        raise ValueError("Invalid config: metrics.energy.backend=igcl requires device.target=GPU or GPU.0")
+    if device.get("allow_fallback", False) is not False:
+        raise ValueError("Invalid config: metrics.energy.backend=igcl requires device.allow_fallback=false")
+
+    helper_path = energy.get("igcl_helper_path")
+    if not isinstance(helper_path, str) or not helper_path.strip():
+        raise ValueError("Invalid config: metrics.energy.igcl_helper_path must be a non-empty EXE path")
+    helper = Path(helper_path.strip()).expanduser()
+    if helper.suffix.lower() != ".exe" or not helper.is_file() or not os.access(helper, os.R_OK):
+        raise ValueError(
+            "Invalid config: metrics.energy.igcl_helper_path must point to an existing, readable .exe file "
+            f"(resolved relative to the working directory): {helper}"
+        )
+
+    device_id = energy.get("igcl_device_id")
+    if not isinstance(device_id, str) or re.fullmatch(r"0[xX][0-9a-fA-F]{4,8}", device_id.strip()) is None:
+        raise ValueError("Invalid config: metrics.energy.igcl_device_id must be a PCI ID such as 0x7D55")
+    return str(helper), "0x" + device_id.strip()[2:].lower()
 
 
 def _validate_config_contract(cfg: Dict[str, Any]) -> None:
@@ -147,11 +194,14 @@ def _validate_config_contract(cfg: Dict[str, Any]) -> None:
         "nvml",
         "jetson",
         "jetson_ina3221",
+        "igcl",
     }:
         raise ValueError(
             "Invalid config: metrics.energy.backend must be one of "
-            "auto, windows_emi/emi, rapl, nvml, jetson_ina3221/jetson"
+            "auto, windows_emi/emi, rapl, nvml, jetson_ina3221/jetson, igcl"
         )
+    if backend == "igcl":
+        validate_igcl_energy_settings(cfg)
 
     emi_channel_raw = energy.get("emi_channel", "RAPL_Package0_PKG")
     if emi_channel_raw is None or not str(emi_channel_raw).strip():

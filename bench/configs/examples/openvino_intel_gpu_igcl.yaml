@@ -1,0 +1,48 @@
+# Optional Intel IGCL V1 GPU-chip energy measurement example.
+# Copy to a Git-ignored local configuration and adjust the model path,
+# input shape, GPU identifier, and native helper path for your machine.
+# GPU-chip telemetry is not absolute-calibrated or process-exclusive.
+# Verify that OpenVINO and IGCL refer to the same physical GPU (Windows LUID).
+model:
+  path: "models/YOUR_MODEL.onnx"
+  backend: "openvino"     # ONNX model executed through the OpenVINO runtime
+  dtype: "fp32"
+
+input:
+  shape: [32, 361, 1]     # REPLACE with the *actual* model input shape
+  batch: 32
+
+device:
+  target: "GPU"
+  allow_fallback: false
+
+run:
+  warmups: 2
+  repeats: 20
+  threads: 8
+
+metrics:
+  sampler_hz: 75
+  cpu_hz: 50
+  pre_roll_s: 0.5
+  post_delay_s: 0.5
+  memory_mode: "static"
+  tegrastats: false
+  energy:
+    enabled: true
+    backend: "igcl"      # IGCL is opt-in; auto selection remains unchanged
+    igcl_helper_path: "bench/native/igcl_energy_helper/build/Release/igcl_energy_helper.exe"
+    igcl_device_id: "0x7D55"   # Device ID is a filter, NOT a full GPU match proof
+    adaptive: true
+    min_duration_s: 5.0
+    max_repeats: 20000
+    baseline_correction:
+      enabled: true
+      method: "post_energy_idle"
+      duration_s: 2.0
+      repetitions: 3
+
+output:
+  dir: "runs/igcl_example"
+  formats: ["json", "csv"]
+  profile_level: "basic"

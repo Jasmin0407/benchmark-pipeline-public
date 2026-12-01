@@ -11,7 +11,7 @@ from datetime import datetime
 import uuid
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from bench.core.schemas.env_schema import EnvSchema
 from bench.core.schemas.hardware_schema import HardwareSchema
@@ -107,7 +107,32 @@ class EnergySchema(BaseModel):
     domains: Optional[Dict[str, Any]] = None
     metadata: Optional[Dict[str, Any]] = None
 
+    @model_validator(mode="after")
+    def validate_igcl_unavailable(self) -> "EnergySchema":
+        """For IGCL, a failed measurement must not retain stale numeric KPIs.
 
+        The rule is opt-in: all existing energy backends keep their historical
+        validation behavior, and valid 0 J increments remain distinguishable
+        from unavailable measurements.
+        """
+        if str(self.backend or "").lower() == "igcl" and not self.available:
+            if not self.reason or not self.reason.strip():
+                raise ValueError("IGCL unavailable measurement must include a reason")
+            numeric_fields = (
+                "total_energy_j", "gross_energy_j", "average_power_w",
+                "duration_s", "energy_per_inference_j", "energy_per_sample_j",
+                "energy_per_signal_s_j", "baseline_adjusted_energy_j",
+                "baseline_adjusted_energy_per_inference_j",
+                "baseline_adjusted_energy_per_sample_j",
+                "baseline_adjusted_energy_per_signal_s_j",
+            )
+            stale = [field for field in numeric_fields if getattr(self, field) is not None]
+            if stale:
+                raise ValueError(
+                    "Unavailable IGCL measurement cannot contain numeric energy KPIs: "
+                    + ", ".join(stale)
+                )
+        return self
 
 
 class ExperimentContextSchema(BaseModel):
